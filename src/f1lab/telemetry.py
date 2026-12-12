@@ -5,12 +5,17 @@ not on time, so "where on track" lines up for both drivers.
 """
 from __future__ import annotations
 
+import json
+import re
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 QUALI_WORDS = ("Qualifying", "Shootout")
+SAVED_DIR = Path(__file__).resolve().parents[2] / "data" / "laps"
 
 
 class SessionDataUnavailable(RuntimeError):
@@ -18,8 +23,33 @@ class SessionDataUnavailable(RuntimeError):
 
 
 # ---------------------------------------------------------------- loading
-def list_events(year: int) -> pd.DataFrame:
-    """Completed events of a season that had a qualifying-type session."""
+def list_events(year: int, data_dir: str | Path | None = None) -> pd.DataFrame:
+    """Completed events of a season that had a qualifying-type session.
+
+    Sessions saved with scripts/build_lap_data.py are always listed (and
+    marked Saved=True), even if the live schedule can't be fetched.
+    """
+    data_dir = Path(data_dir) if data_dir is not None else SAVED_DIR
+    saved = saved_index(year, data_dir)
+    try:
+        live = _live_events(year)
+    except Exception:
+        live = pd.DataFrame(columns=["RoundNumber", "EventName", "Location", "Sessions"])
+    rows = {int(r.RoundNumber): dict(r._asdict()) for r in live.itertuples(index=False)}
+    for r in saved.itertuples(index=False):
+        row = rows.setdefault(int(r.RoundNumber), dict(RoundNumber=int(r.RoundNumber), EventName=r.EventName,
+                                                       Location="", Sessions=[]))
+        if r.Session not in row["Sessions"]:
+            row["Sessions"] = list(row["Sessions"]) + [r.Session]
+    out = pd.DataFrame(sorted(rows.values(), key=lambda d: d["RoundNumber"]))
+    if out.empty:
+        return pd.DataFrame(columns=["RoundNumber", "EventName", "Location", "Sessions", "SavedSessions"])
+    saved_map = saved.groupby("RoundNumber")["Session"].apply(list).to_dict() if len(saved) else {}
+    out["SavedSessions"] = out["RoundNumber"].map(lambda r: saved_map.get(r, []))
+    return out.reset_index(drop=True)
+
+
+def _live_events(year: int) -> pd.DataFrame:
     import fastf1
 
     sched = fastf1.get_event_schedule(year, include_testing=False)
@@ -60,8 +90,9 @@ def load_session(year: int, round_number: int, session_name: str, cache_dir: str
     if missing:
         raise SessionDataUnavailable(
             "Lap timing or telemetry for this session couldn't be downloaded. "
-            "If the session was in the last few days the data may not be published yet; "
-            "otherwise the F1 timing server may be busy. Try again in a minute or pick another session.")
+            "If the session was in the last few days the data may not be published yet. "
+            "On the hosted website, live downloads from F1 are often blocked: pick a race marked ⚡ "
+            "(saved in the app), or run the app on your own computer.")
     return s
 
 
@@ -167,13 +198,135 @@ def rotate(x, y, degrees: float):
     return x * np.cos(a) - y * np.sin(a), x * np.sin(a) + y * np.cos(a)
 
 
-def corners_on_grid(circuit_info, aligned: pd.DataFrame, tel_a: pd.DataFrame) -> pd.DataFrame:
+def corners_on_grid(corners: pd.DataFrame | None, aligned: pd.DataFrame, tel_a: pd.DataFrame) -> pd.DataFrame:
     """Corner numbers with distances rescaled to the aligned grid."""
-    if circuit_info is None or getattr(circuit_info, "corners", None) is None:
+    if corners is None or len(corners) == 0:
         return pd.DataFrame(columns=["Label", "Distance", "X", "Y"])
-    c = circuit_info.corners.copy()
+    c = corners.copy()
     scale = aligned["Distance"].iloc[-1] / tel_a["Distance"].iloc[-1]
     c["Label"] = c["Number"].astype(int).astype(str) + c.get("Letter", "").fillna("").astype(str)
     c["Distance"] = c["Distance"] * scale
     return c[(c["Distance"] >= 0) & (c["Distance"] <= aligned["Distance"].iloc[-1])][
         ["Label", "Distance", "X", "Y"]].reset_index(drop=True)
+
+
+# ---------------------------------------------------------------- session data
+@dataclass
+class SessionData:
+    """Everything the app needs from one session: drivers, each driver's
+    fastest-lap telemetry and summary, and the circuit's corners."""
+    year: int
+    round_number: int
+    event_name: str
+    session_name: str
+    drivers: pd.DataFrame
+    laps: dict = field(default_factory=dict)      # driver -> (telemetry DataFrame, summary dict)
+    corners: pd.DataFrame | None = None
+    rotation: float = 0.0
+    source: str = "live"                            # "live" (FastF1) or "saved" (files in the repo)
+
+    def lap(self, driver: str):
+        return self.laps.get(driver, (None, None))
+
+
+def session_data_from_fastf1(year: int, round_number: int, session_name: str,
+                             cache_dir: str = "data/fastf1_cache") -> SessionData:
+    s = load_session(year, round_number, session_name, cache_dir)
+    drivers = drivers_in_session(s)
+    laps = {}
+    for drv in drivers["Abbreviation"]:
+        try:
+            lap = fastest_lap(s, drv)
+            if lap is not None:
+                laps[drv] = (lap_telemetry(lap), lap_summary(lap))
+        except Exception:
+            continue  # one driver's bad telemetry shouldn't sink the session
+    try:
+        ci = s.get_circuit_info()
+        corners = ci.corners[["Number", "Letter", "Distance", "X", "Y"]].copy()
+        rotation = float(ci.rotation)
+    except Exception:
+        corners, rotation = None, 0.0
+    try:
+        event_name = s.event["EventName"]
+    except Exception:
+        event_name = f"Round {round_number}"
+    return SessionData(year, round_number, event_name, session_name, drivers, laps, corners, rotation, "live")
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+
+def _paths(year: int, round_number: int, session_name: str, data_dir: str | Path | None = None):
+    data_dir = Path(data_dir) if data_dir is not None else SAVED_DIR
+    stem = Path(data_dir) / str(year) / f"{round_number:02d}_{_slug(session_name)}"
+    return stem.with_suffix(".parquet"), stem.with_suffix(".json")
+
+
+def save_session_data(sd: SessionData, data_dir: str | Path | None = None) -> Path:
+    """Write telemetry (parquet, float32) + metadata (json) for one session."""
+    data_dir = Path(data_dir) if data_dir is not None else SAVED_DIR
+    pq, js = _paths(sd.year, sd.round_number, sd.session_name, data_dir)
+    pq.parent.mkdir(parents=True, exist_ok=True)
+    frames = [tel.astype("float32").assign(Driver=drv) for drv, (tel, _) in sd.laps.items()]
+    pd.concat(frames, ignore_index=True).to_parquet(pq, index=False)
+
+    def clean(v):
+        if isinstance(v, (np.floating, float)):
+            return None if not np.isfinite(v) else float(v)
+        if isinstance(v, (np.integer,)):
+            return int(v)
+        return v
+    meta = {
+        "year": sd.year, "round_number": sd.round_number, "event_name": sd.event_name,
+        "session_name": sd.session_name, "rotation": sd.rotation,
+        "drivers": [{k: clean(v) for k, v in r.items()} for r in sd.drivers.to_dict("records")],
+        "summaries": {drv: {k: clean(v) for k, v in summ.items()} for drv, (_, summ) in sd.laps.items()},
+        "corners": None if sd.corners is None else
+        [{k: clean(v) for k, v in r.items()} for r in sd.corners.to_dict("records")],
+    }
+    js.write_text(json.dumps(meta, indent=1))
+    return pq
+
+
+def load_saved_session(year: int, round_number: int, session_name: str,
+                       data_dir: str | Path | None = None) -> SessionData | None:
+    data_dir = Path(data_dir) if data_dir is not None else SAVED_DIR
+    pq, js = _paths(year, round_number, session_name, data_dir)
+    if not (pq.exists() and js.exists()):
+        return None
+    meta = json.loads(js.read_text())
+    tel = pd.read_parquet(pq)
+    laps = {}
+    for drv, g in tel.groupby("Driver", sort=False):
+        summ = {k: (np.nan if v is None else v) for k, v in meta["summaries"].get(drv, {}).items()}
+        laps[drv] = (g.drop(columns="Driver").astype("float64").reset_index(drop=True), summ)
+    corners = pd.DataFrame(meta["corners"]) if meta.get("corners") else None
+    return SessionData(meta["year"], meta["round_number"], meta["event_name"], meta["session_name"],
+                       pd.DataFrame(meta["drivers"]), laps, corners, meta.get("rotation") or 0.0, "saved")
+
+
+def saved_index(year: int, data_dir: str | Path | None = None) -> pd.DataFrame:
+    """Sessions saved for a season: RoundNumber, EventName, Session."""
+    data_dir = Path(data_dir) if data_dir is not None else SAVED_DIR
+    rows = []
+    for js in sorted((Path(data_dir) / str(year)).glob("*.json")):
+        if not js.with_suffix(".parquet").exists():
+            continue
+        try:
+            m = json.loads(js.read_text())
+            rows.append(dict(RoundNumber=int(m["round_number"]), EventName=m["event_name"], Session=m["session_name"]))
+        except Exception:
+            continue
+    return pd.DataFrame(rows, columns=["RoundNumber", "EventName", "Session"])
+
+
+def get_session_data(year: int, round_number: int, session_name: str,
+                     data_dir: str | Path | None = None) -> SessionData:
+    """Saved copy if there is one, otherwise download live with FastF1."""
+    data_dir = Path(data_dir) if data_dir is not None else SAVED_DIR
+    saved = load_saved_session(year, round_number, session_name, data_dir)
+    if saved is not None:
+        return saved
+    return session_data_from_fastf1(year, round_number, session_name)

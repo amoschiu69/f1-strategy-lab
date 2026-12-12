@@ -31,18 +31,9 @@ def cached_events(year: int) -> pd.DataFrame:
     return T.list_events(year)
 
 
-@st.cache_resource(show_spinner=False, max_entries=6)
-def cached_session(year: int, rnd: int, name: str):
-    return T.load_session(year, rnd, name)
-
-
-@st.cache_data(show_spinner=False, max_entries=64)
-def cached_lap(year: int, rnd: int, name: str, driver: str):
-    s = cached_session(year, rnd, name)
-    lap = T.fastest_lap(s, driver)
-    if lap is None:
-        return None, None
-    return T.lap_telemetry(lap), T.lap_summary(lap)
+@st.cache_resource(show_spinner=False, max_entries=8)
+def cached_session(year: int, rnd: int, name: str) -> T.SessionData:
+    return T.get_session_data(year, rnd, name)
 
 
 def fmt_lap(s: float) -> str:
@@ -66,19 +57,23 @@ if events.empty:
     st.info(f"No completed qualifying sessions for {year} yet. Pick an earlier season.")
     st.stop()
 
-ev_label = events["EventName"] + " (Rd " + events["RoundNumber"].astype(str) + ")"
+ev_label = (events["EventName"] + " (Rd " + events["RoundNumber"].astype(str) + ")"
+            + np.where(events["SavedSessions"].str.len() > 0, " ⚡", ""))
 ev_idx = st.sidebar.selectbox("Grand Prix", range(len(events)), format_func=lambda i: ev_label.iloc[i],
                               index=len(events) - 1)
 event = events.iloc[ev_idx]
 sessions = event["Sessions"]
 session_name = sessions[0] if len(sessions) == 1 else st.sidebar.radio(
     "Session", sessions, index=sessions.index("Qualifying") if "Qualifying" in sessions else 0)
+if events["SavedSessions"].str.len().sum() > 0:
+    st.sidebar.caption("⚡ = saved in the app, loads instantly. Other races are downloaded live, "
+                       "which may not work on the hosted site.")
 
 with st.spinner(f"Loading {year} {event['EventName']} {session_name}… "
                 "(first load of a session takes ~30–60 s, then it's cached)"):
     try:
         session = cached_session(year, int(event["RoundNumber"]), session_name)
-        drivers = T.drivers_in_session(session)
+        drivers = session.drivers
     except T.SessionDataUnavailable as e:
         st.warning(f"**{year} {event['EventName']} {session_name}:** {e}")
         if st.button("Try again"):
@@ -108,13 +103,8 @@ if a == b:
     st.warning("Pick two different drivers.")
     st.stop()
 
-args = (year, int(event["RoundNumber"]), session_name)
-try:
-    tel_a, sum_a = cached_lap(*args, a)
-    tel_b, sum_b = cached_lap(*args, b)
-except Exception as e:
-    st.error(f"Couldn't read the lap data for {a} or {b}: {e}")
-    st.stop()
+tel_a, sum_a = session.lap(a)
+tel_b, sum_b = session.lap(b)
 missing = [d for d, t in ((a, tel_a), (b, tel_b)) if t is None]
 if missing:
     st.warning(f"No counted lap time for {', '.join(missing)} in this session. Pick another driver.")
@@ -122,11 +112,7 @@ if missing:
 
 al = T.align(tel_a, tel_b, sum_a["LapTime"], sum_b["LapTime"])
 ms = T.minisectors(al, n_mini)
-try:
-    circuit = session.get_circuit_info()
-except Exception:
-    circuit = None
-corners = T.corners_on_grid(circuit, al, tel_a)
+corners = T.corners_on_grid(session.corners, al, tel_a)
 
 # ---------------------------------------------------------------- header
 gap = sum_b["LapTime"] - sum_a["LapTime"]
@@ -153,7 +139,7 @@ sec["Gap"] = sec[b] - sec[a]
 sec["Faster"] = np.where(sec["Gap"] > 0, a, np.where(sec["Gap"] < 0, b, "="))
 c3.markdown("**Sector times (s)**")
 c3.dataframe(sec.style.format({a: "{:.3f}", b: "{:.3f}", "Gap": "{:+.3f}"}, na_rep="—"),
-             hide_index=True, use_container_width=True)
+             hide_index=True, width="stretch")
 
 
 # ---------------------------------------------------------------- telemetry
@@ -191,12 +177,12 @@ fig.update_layout(height=820, template="plotly_white", hovermode="x unified",
                   font=dict(color=TEXT))
 fig.update_annotations(font=dict(size=11, color=TEXT2), x=0, xanchor="left",
                        selector=dict(xref="paper"))
-st.plotly_chart(fig, use_container_width=True)
+st.plotly_chart(fig, width="stretch")
 
 # ---------------------------------------------------------------- track map
 st.subheader("Who was faster where")
 left, right = st.columns([3, 2])
-rot = getattr(circuit, "rotation", 0.0) if circuit is not None else 0.0
+rot = session.rotation
 x, y = T.rotate(al["XA"], al["YA"], rot)
 tmap = go.Figure()
 tmap.add_trace(go.Scatter(x=x, y=y, mode="lines", line=dict(color=GRID, width=12),
@@ -230,7 +216,7 @@ tmap.update_xaxes(visible=False)
 tmap.update_yaxes(visible=False, scaleanchor="x", scaleratio=1)
 tmap.update_layout(height=520, template="plotly_white", margin=dict(l=0, r=0, t=10, b=0),
                    legend=dict(orientation="h", y=1.02, x=0))
-left.plotly_chart(tmap, use_container_width=True)
+left.plotly_chart(tmap, width="stretch")
 
 ms_tab = ms.assign(**{"Faster driver": ms["Faster"].map({"A": a, "B": b})})
 biggest = ms_tab.sort_values("Gain", ascending=False).head(5)
@@ -241,14 +227,14 @@ right.dataframe(
                                + biggest["End"].round(-1).astype(int).astype(str),
                   "Faster": biggest["Faster driver"],
                   "By (s)": biggest["Gain"].round(3)}),
-    hide_index=True, use_container_width=True)
+    hide_index=True, width="stretch")
 right.markdown(
     f"**Top speed:** {a} {al['SpeedA'].max():.0f} km/h · {b} {al['SpeedB'].max():.0f} km/h  \n"
     f"**Full throttle:** {a} {(al['ThrottleA'] >= 98).mean():.0%} · {b} {(al['ThrottleB'] >= 98).mean():.0%} of the lap  \n"
     f"**Braking:** {a} {(al['BrakeA'] > 50).mean():.0%} · {b} {(al['BrakeB'] > 50).mean():.0%} of the lap")
 
 with st.expander("Data table and download"):
-    st.dataframe(al.round(3), use_container_width=True, height=300)
+    st.dataframe(al.round(3), width="stretch", height=300)
     st.download_button("Download aligned telemetry (CSV)", al.to_csv(index=False),
                        file_name=f"{year}_{event['EventName'].replace(' ', '_')}_{a}_vs_{b}.csv",
                        mime="text/csv")

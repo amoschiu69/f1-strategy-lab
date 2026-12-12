@@ -30,7 +30,7 @@ def _app():
 def test_app_renders_comparison(fake_fastf1):
     at = _app().run()
     assert not at.exception, at.exception
-    assert "VER vs NOR" in at.title[0].value
+    assert any("VER vs NOR" in t.value for t in at.title)
     assert len(at.get("plotly_chart")) == 2
 
 
@@ -66,3 +66,52 @@ def test_app_shows_friendly_message_when_data_missing(fake_fastf1):
     at.selectbox[0].set_value(2018).run()   # last round (3) is the broken one
     assert not at.exception, at.exception
     assert any("couldn't be downloaded" in w.value for w in at.warning)
+
+
+def test_saved_session_roundtrip(fake_fastf1, tmp_path):
+    from f1lab import telemetry as T
+    live = T.session_data_from_fastf1(2024, 1, "Qualifying", cache_dir=str(tmp_path / "c"))
+    T.save_session_data(live, tmp_path)
+    saved = T.load_saved_session(2024, 1, "Qualifying", tmp_path)
+    assert saved.source == "saved" and set(saved.laps) == set(live.laps)
+    tl, sl = live.lap("VER")
+    ts, ss = saved.lap("VER")
+    assert np.allclose(tl["Speed"], ts["Speed"], atol=0.01)
+    assert np.isclose(sl["LapTime"], ss["LapTime"])
+    assert list(saved.drivers["Abbreviation"]) == list(live.drivers["Abbreviation"])
+    assert saved.corners is not None and saved.rotation == live.rotation
+    idx = T.saved_index(2024, tmp_path)
+    assert list(idx["Session"]) == ["Qualifying"]
+
+
+def test_build_script_saves_and_skips(fake_fastf1, tmp_path, monkeypatch, capsys):
+    from f1lab import telemetry as T
+    monkeypatch.setattr(T, "SAVED_DIR", tmp_path)
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_lap_data
+    build_lap_data.main(["--year", "2024", "--gp", "Bahrain", "--cache", str(tmp_path / "c")])
+    assert "1 saved" in capsys.readouterr().out
+    build_lap_data.main(["--year", "2024", "--gp", "Bahrain", "--cache", str(tmp_path / "c")])
+    assert "1 skipped" in capsys.readouterr().out
+
+
+def test_app_works_from_saved_data_when_f1_unreachable(fake_fastf1, tmp_path, monkeypatch):
+    """The hosted-site situation: schedule and timing downloads all fail."""
+    import fastf1
+    from f1lab import telemetry as T
+    sd = T.session_data_from_fastf1(2025, 1, "Qualifying", cache_dir=str(tmp_path / "c"))
+    sd.event_name = "Bahrain Grand Prix"
+    T.save_session_data(sd, tmp_path)
+
+    def down(*a, **k):
+        raise ConnectionError("blocked")
+    monkeypatch.setattr(fastf1, "get_event_schedule", down)
+    monkeypatch.setattr(fastf1, "get_session", down)
+    monkeypatch.setattr(T, "SAVED_DIR", tmp_path)
+
+    at = _app().run()
+    at.selectbox[0].set_value(2025).run()
+    assert not at.exception, at.exception
+    titles = [t.value for t in at.title]
+    assert any("VER vs NOR" in t and "Bahrain" in t for t in titles), titles
+    assert len(at.get("plotly_chart")) == 2

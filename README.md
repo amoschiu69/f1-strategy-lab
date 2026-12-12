@@ -21,6 +21,16 @@ An interactive website: pick a **season, Grand Prix and two drivers** to compare
 ```bash
 streamlit run streamlit_app.py
 ```
+**Saved data (for the hosted site).** Free hosting can't reach F1's timing server, so the app also reads
+qualifying telemetry saved in `data/laps/`. Races marked ⚡ in the app are saved and load instantly.
+To add a season, run this on your own computer, then commit and push:
+
+```bash
+python scripts/build_lap_data.py --year 2025            # whole season (~10–20 min first time)
+python scripts/build_lap_data.py --year 2026 --gp Abu   # one Grand Prix
+git add data/laps && git commit -m "Add saved lap data" && git push
+```
+
 Code: `streamlit_app.py` (page) and `src/f1lab/telemetry.py` (loading, distance alignment, mini-sectors). Seasons from 2018 onward; Sprint Qualifying and Sprint Shootout are included where a weekend had them.
 
 ---
@@ -108,7 +118,8 @@ The first real-race run downloads data into `data/fastf1_cache/` (about 1 minute
 f1-strategy-lab/
 ├── streamlit_app.py     # qualifying lap comparison website
 ├── src/f1lab/
-│   ├── telemetry.py     # lap telemetry loading + alignment for the app
+│   ├── telemetry.py     # lap telemetry: live/saved loading, alignment, mini-sectors
+├── scripts/build_lap_data.py  # saves qualifying telemetry into data/laps/ for the website
 │   ├── data.py          # FastF1 loading, cleaning, pit-loss estimate
 │   ├── degradation.py   # regression model + stint-grouped CV
 │   ├── strategy.py      # strategy search + Monte Carlo
