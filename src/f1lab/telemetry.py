@@ -13,6 +13,10 @@ import pandas as pd
 QUALI_WORDS = ("Qualifying", "Shootout")
 
 
+class SessionDataUnavailable(RuntimeError):
+    """The session exists but its lap timing or telemetry could not be loaded."""
+
+
 # ---------------------------------------------------------------- loading
 def list_events(year: int) -> pd.DataFrame:
     """Completed events of a season that had a qualifying-type session."""
@@ -43,6 +47,21 @@ def load_session(year: int, round_number: int, session_name: str, cache_dir: str
     fastf1.Cache.enable_cache(cache_dir)
     s = fastf1.get_session(year, round_number, session_name)
     s.load(laps=True, telemetry=True, weather=False, messages=False)
+    # FastF1 logs download failures instead of raising, leaving parts of the
+    # session empty. Fail loudly here so a half-loaded session is never cached.
+    missing = []
+    for part in ("laps", "car_data", "pos_data"):
+        try:
+            data = getattr(s, part)
+            if data is None or len(data) == 0:
+                missing.append(part)
+        except Exception:
+            missing.append(part)
+    if missing:
+        raise SessionDataUnavailable(
+            "Lap timing or telemetry for this session couldn't be downloaded. "
+            "If the session was in the last few days the data may not be published yet; "
+            "otherwise the F1 timing server may be busy. Try again in a minute or pick another session.")
     return s
 
 

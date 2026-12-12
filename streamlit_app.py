@@ -79,6 +79,11 @@ with st.spinner(f"Loading {year} {event['EventName']} {session_name}… "
     try:
         session = cached_session(year, int(event["RoundNumber"]), session_name)
         drivers = T.drivers_in_session(session)
+    except T.SessionDataUnavailable as e:
+        st.warning(f"**{year} {event['EventName']} {session_name}:** {e}")
+        if st.button("Try again"):
+            st.rerun()
+        st.stop()
     except Exception as e:
         st.error(f"Couldn't load this session: {e}")
         st.stop()
@@ -104,8 +109,12 @@ if a == b:
     st.stop()
 
 args = (year, int(event["RoundNumber"]), session_name)
-tel_a, sum_a = cached_lap(*args, a)
-tel_b, sum_b = cached_lap(*args, b)
+try:
+    tel_a, sum_a = cached_lap(*args, a)
+    tel_b, sum_b = cached_lap(*args, b)
+except Exception as e:
+    st.error(f"Couldn't read the lap data for {a} or {b}: {e}")
+    st.stop()
 missing = [d for d, t in ((a, tel_a), (b, tel_b)) if t is None]
 if missing:
     st.warning(f"No counted lap time for {', '.join(missing)} in this session. Pick another driver.")

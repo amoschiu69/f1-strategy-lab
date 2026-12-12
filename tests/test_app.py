@@ -53,3 +53,16 @@ def test_align_matches_official_gap(fake_fastf1):
     assert np.isclose(al["Delta"].iloc[-1], sb["LapTime"] - sa["LapTime"], atol=1e-6)
     ms = T.minisectors(al, 25)
     assert np.isclose(ms["TimeB"].sum() - ms["TimeA"].sum(), al["Delta"].iloc[-1])
+
+
+def test_half_loaded_session_raises(fake_fastf1):
+    from f1lab import telemetry as T
+    with pytest.raises(T.SessionDataUnavailable):
+        T.load_session(2018, 3, "Qualifying", cache_dir="/tmp/fake_cache")
+
+
+def test_app_shows_friendly_message_when_data_missing(fake_fastf1):
+    at = _app().run()
+    at.selectbox[0].set_value(2018).run()   # last round (3) is the broken one
+    assert not at.exception, at.exception
+    assert any("couldn't be downloaded" in w.value for w in at.warning)

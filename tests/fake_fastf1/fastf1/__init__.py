@@ -82,6 +82,9 @@ class _Laps:
     def __init__(self, laps):
         self.laps = laps
 
+    def __len__(self):
+        return len(self.laps)
+
     def pick_drivers(self, d):
         return _DriverLaps(self.laps.get(d))
 
@@ -103,6 +106,9 @@ class Session:
     def load(self, **k):
         self.results = pd.DataFrame([dict(Abbreviation=a, FullName=f, TeamName=t, TeamColor="",
                                           Position=float(i + 1)) for i, (a, f, t, _) in enumerate(DRIVERS)])
+        if self.rnd == 3 and self.name == "Qualifying" and self.year == 2018:
+            return  # simulate a failed timing download: results only
+        self.car_data = self.pos_data = {"VER": 1}
         laps = {a: Lap(a, sk, i) for i, (a, _, _, sk) in enumerate(DRIVERS) if a != "PIA"}  # PIA: no time
         self.laps = _Laps(laps)
 
