@@ -13,10 +13,12 @@ This is the core question an F1 strategy team answers every race weekend. The pr
 
 An interactive website: pick a **season, Grand Prix and two drivers** to compare their fastest qualifying laps.
 
-- Lap times, the gap, and sector-by-sector comparison
-- Running time gap along the lap, plus speed, throttle, brake and gear traces with corner numbers
-- Track map coloured by who was faster in each mini-sector, and where the biggest differences were
-- Download of the aligned telemetry as CSV
+- A plain-English verdict and key takeaways (where each driver gained most, by corner)
+- Corner-by-corner time gained chart and the running gap through the lap
+- Track map coloured by who was faster in each section
+- Speed, throttle, brake and gear traces with corner numbers
+- Sector table, CSV download, a swap button, and shareable links (the URL holds the comparison)
+- Works on phones: all controls are on the page, not in a sidebar
 
 ```bash
 streamlit run streamlit_app.py

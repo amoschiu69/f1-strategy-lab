@@ -36,16 +36,26 @@ def _app():
 def test_app_renders_comparison(fake_fastf1):
     at = _app().run()
     assert not at.exception, at.exception
-    assert any("VER vs NOR" in t.value for t in at.title)
-    assert len(at.get("plotly_chart")) == 2
+    assert not at.exception, at.exception
+    md = " ".join(m.value for m in at.markdown)
+    assert "Verstappen</b> beat <b>Norris" in md
+    assert len(at.get("plotly_chart")) == 4
 
 
 def test_same_driver_and_missing_lap(fake_fastf1):
     at = _app().run()
-    at.selectbox[3].set_value(0).run()          # Driver B = Driver A
-    assert any("two different drivers" in w.value for w in at.warning)
-    at.selectbox[3].set_value(3).run()          # PIA has no counted lap
-    assert any("No counted lap" in w.value for w in at.warning)
+    at.selectbox(key="drv_b").set_value("VER").run()   # Driver B = Driver A
+    assert any("two different drivers" in w.value for w in at.info)
+    opts = at.selectbox(key="drv_b").options
+    assert not any("Piastri" in o for o in opts)      # PIA has no counted lap: not offered
+
+
+def test_swap_button_and_share_link(fake_fastf1):
+    at = _app().run()
+    a, b = at.selectbox(key="drv_a").value, at.selectbox(key="drv_b").value
+    at.button[0].click().run()
+    assert (at.selectbox(key="drv_a").value, at.selectbox(key="drv_b").value) == (b, a)
+    assert at.query_params["a"] in (b, [b]) and at.query_params["b"] in (a, [a])
 
 
 def test_align_matches_official_gap(fake_fastf1):
@@ -69,9 +79,9 @@ def test_half_loaded_session_raises(fake_fastf1):
 
 def test_app_shows_friendly_message_when_data_missing(fake_fastf1):
     at = _app().run()
-    at.selectbox[0].set_value(2018).run()   # last round (3) is the broken one
+    at.selectbox(key="year").set_value(2018).run()   # last round (3) is the broken one
     assert not at.exception, at.exception
-    assert any("couldn't be downloaded" in w.value for w in at.warning)
+    assert any("isn't available yet" in w.value for w in at.warning)
 
 
 def test_saved_session_roundtrip(fake_fastf1, tmp_path):
@@ -116,11 +126,11 @@ def test_app_works_from_saved_data_when_f1_unreachable(fake_fastf1, tmp_path, mo
     monkeypatch.setattr(T, "SAVED_DIR", tmp_path)
 
     at = _app().run()
-    at.selectbox[0].set_value(2025).run()
+    at.selectbox(key="year").set_value(2025).run()
     assert not at.exception, at.exception
-    titles = [t.value for t in at.title]
-    assert any("VER vs NOR" in t and "Bahrain" in t for t in titles), titles
-    assert len(at.get("plotly_chart")) == 2
+    md = " ".join(m.value for m in at.markdown)
+    assert "Verstappen</b> beat <b>Norris" in md and "Bahrain" in md
+    assert len(at.get("plotly_chart")) == 4
 
 
 def test_tracinginsights_parsing():
@@ -147,3 +157,26 @@ def test_tracinginsights_real_session():
     assert sd.drivers["Abbreviation"].iloc[0] == "PIA"
     assert abs(sd.lap("PIA")[1]["LapTime"] - 89.841) < 1e-6
     assert sd.corners is not None and len(sd.laps) >= 18
+
+
+def test_shared_link_opens_that_comparison(fake_fastf1):
+    at = _app()
+    at.query_params.update({"year": "2026", "rnd": "1", "a": "LEC", "b": "VER"})
+    at.run()
+    assert not at.exception, at.exception
+    assert at.selectbox(key="rnd").value == 1
+    assert (at.selectbox(key="drv_a").value, at.selectbox(key="drv_b").value) == ("LEC", "VER")
+
+
+def test_where_and_corner_zones():
+    sys.path.insert(0, str(ROOT / "src"))
+    import pandas as pd
+    from f1lab import telemetry as T
+    corners = pd.DataFrame({"Label": ["1", "2", "3"], "Distance": [500.0, 1500.0, 3000.0], "X": 0, "Y": 0})
+    assert T.where(510, corners) == "Turn 1"
+    assert T.where(1000, corners) == "between Turn 1 and Turn 2"
+    assert T.where(3500, corners) == "after Turn 3"
+    al = pd.DataFrame({"Distance": np.linspace(0, 4000, 401)})
+    al["Delta"] = np.where(al["Distance"] < 1000, 0.0, 0.2)   # A gains 0.2s around Turn 1/2 boundary
+    z = T.corner_zones(al, corners)
+    assert np.isclose(z["Gain"].sum(), 0.2) and list(z["Label"]) == ["Turn 1", "Turn 2", "Turn 3"]

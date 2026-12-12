@@ -476,3 +476,41 @@ def session_data_from_tracinginsights(year: int, round_number: int, event_name: 
         pass
     return SessionData(year, round_number, event_name, session_name, drivers, laps, corners, rotation,
                        "tracinginsights")
+
+
+# ---------------------------------------------------------------- plain-English insights
+def corner_zones(aligned: pd.DataFrame, corners: pd.DataFrame) -> pd.DataFrame:
+    """Split the lap into one zone per corner (boundaries halfway between
+    corners) and measure time gained in each. Gain > 0 means driver A gained."""
+    d_end = aligned["Distance"].iloc[-1]
+    if corners is None or len(corners) == 0:
+        return pd.DataFrame(columns=["Label", "Start", "End", "Gain"])
+    c = corners.sort_values("Distance").reset_index(drop=True)
+    mids = ((c["Distance"].values[:-1] + c["Distance"].values[1:]) / 2).tolist()
+    starts = [0.0] + mids
+    ends = mids + [d_end]
+    delta_at = lambda x: float(np.interp(x, aligned["Distance"], aligned["Delta"]))  # noqa: E731
+    return pd.DataFrame({
+        "Label": ["Turn " + str(l) for l in c["Label"]],
+        "Start": starts, "End": ends,
+        "Gain": [delta_at(e) - delta_at(s) for s, e in zip(starts, ends)],
+    })
+
+
+def where(distance: float, corners: pd.DataFrame | None) -> str:
+    """Describe a point on the lap in words, e.g. 'Turn 4' or 'between Turn 9 and Turn 10'."""
+    if corners is None or len(corners) == 0:
+        return f"{distance:,.0f} m into the lap"
+    c = corners.sort_values("Distance")
+    dist = c["Distance"].to_numpy()
+    labels = c["Label"].astype(str).to_numpy()
+    i = int(np.argmin(np.abs(dist - distance)))
+    if abs(dist[i] - distance) < 120:
+        return f"Turn {labels[i]}"
+    before = np.where(dist < distance)[0]
+    after = np.where(dist > distance)[0]
+    if len(before) and len(after):
+        return f"between Turn {labels[before[-1]]} and Turn {labels[after[0]]}"
+    if len(after):
+        return f"before Turn {labels[after[0]]}"
+    return f"after Turn {labels[before[-1]]}"
