@@ -1,0 +1,55 @@
+"""Smoke tests for the Streamlit lap-comparison app, using a fake fastf1."""
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+FAKE = str(ROOT / "tests" / "fake_fastf1")
+
+
+@pytest.fixture
+def fake_fastf1(monkeypatch):
+    real = sys.modules.pop("fastf1", None)
+    monkeypatch.syspath_prepend(FAKE)
+    monkeypatch.syspath_prepend(str(ROOT / "src"))
+    import fastf1  # noqa: F401  (the fake)
+    assert getattr(fastf1, "FAKE", False)
+    yield
+    sys.modules.pop("fastf1", None)
+    if real is not None:
+        sys.modules["fastf1"] = real
+
+
+def _app():
+    from streamlit.testing.v1 import AppTest
+    return AppTest.from_file(str(ROOT / "streamlit_app.py"), default_timeout=60)
+
+
+def test_app_renders_comparison(fake_fastf1):
+    at = _app().run()
+    assert not at.exception, at.exception
+    assert "VER vs NOR" in at.title[0].value
+    assert len(at.get("plotly_chart")) == 2
+
+
+def test_same_driver_and_missing_lap(fake_fastf1):
+    at = _app().run()
+    at.selectbox[3].set_value(0).run()          # Driver B = Driver A
+    assert any("two different drivers" in w.value for w in at.warning)
+    at.selectbox[3].set_value(3).run()          # PIA has no counted lap
+    assert any("No counted lap" in w.value for w in at.warning)
+
+
+def test_align_matches_official_gap(fake_fastf1):
+    import fastf1
+    from f1lab import telemetry as T
+    s = fastf1.get_session(2024, 1, "Qualifying"); s.load()
+    la, lb = T.fastest_lap(s, "VER"), T.fastest_lap(s, "NOR")
+    ta, tb = T.lap_telemetry(la), T.lap_telemetry(lb)
+    sa, sb = T.lap_summary(la), T.lap_summary(lb)
+    al = T.align(ta, tb, sa["LapTime"], sb["LapTime"])
+    assert np.isclose(al["Delta"].iloc[-1], sb["LapTime"] - sa["LapTime"], atol=1e-6)
+    ms = T.minisectors(al, 25)
+    assert np.isclose(ms["TimeB"].sum() - ms["TimeA"].sum(), al["Delta"].iloc[-1])

@@ -9,6 +9,20 @@ This is the core question an F1 strategy team answers every race weekend. The pr
 
 *(Charts above come from the built-in synthetic race. Run on a real race to replace them.)*
 
+## 🏁 Qualifying Lap Comparison app
+
+An interactive website: pick a **season, Grand Prix and two drivers** to compare their fastest qualifying laps.
+
+- Lap times, the gap, and sector-by-sector comparison
+- Running time gap along the lap, plus speed, throttle, brake and gear traces with corner numbers
+- Track map coloured by who was faster in each mini-sector, and where the biggest differences were
+- Download of the aligned telemetry as CSV
+
+```bash
+streamlit run streamlit_app.py
+```
+Code: `streamlit_app.py` (page) and `src/f1lab/telemetry.py` (loading, distance alignment, mini-sectors). Seasons from 2018 onward; Sprint Qualifying and Sprint Shootout are included where a weekend had them.
+
 ---
 
 ## Pipeline
@@ -92,7 +106,9 @@ The first real-race run downloads data into `data/fastf1_cache/` (about 1 minute
 
 ```
 f1-strategy-lab/
+├── streamlit_app.py     # qualifying lap comparison website
 ├── src/f1lab/
+│   ├── telemetry.py     # lap telemetry loading + alignment for the app
 │   ├── data.py          # FastF1 loading, cleaning, pit-loss estimate
 │   ├── degradation.py   # regression model + stint-grouped CV
 │   ├── strategy.py      # strategy search + Monte Carlo
