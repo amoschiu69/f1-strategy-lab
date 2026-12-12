@@ -34,7 +34,10 @@ def list_events(year: int, data_dir: str | Path | None = None) -> pd.DataFrame:
     try:
         live = _live_events(year)
     except Exception:
-        live = pd.DataFrame(columns=["RoundNumber", "EventName", "Location", "Sessions"])
+        try:
+            live = _ti_events(year)
+        except Exception:
+            live = pd.DataFrame(columns=["RoundNumber", "EventName", "Location", "Sessions"])
     rows = {int(r.RoundNumber): dict(r._asdict()) for r in live.itertuples(index=False)}
     for r in saved.itertuples(index=False):
         row = rows.setdefault(int(r.RoundNumber), dict(RoundNumber=int(r.RoundNumber), EventName=r.EventName,
@@ -47,6 +50,19 @@ def list_events(year: int, data_dir: str | Path | None = None) -> pd.DataFrame:
     saved_map = saved.groupby("RoundNumber")["Session"].apply(list).to_dict() if len(saved) else {}
     out["SavedSessions"] = out["RoundNumber"].map(lambda r: saved_map.get(r, []))
     return out.reset_index(drop=True)
+
+
+def _ti_events(year: int) -> pd.DataFrame:
+    """Backup calendar: Grand Prix folders in the TracingInsights repo for that season.
+    Round numbers aren't known here, so events are numbered alphabetically."""
+    import requests
+
+    r = requests.get(f"https://api.github.com/repos/TracingInsights/{year}/git/trees/HEAD", timeout=20)
+    r.raise_for_status()
+    names = sorted(t["path"] for t in r.json().get("tree", [])
+                   if t["type"] == "tree" and t["path"].endswith("Grand Prix"))
+    return pd.DataFrame({"RoundNumber": range(1, len(names) + 1), "EventName": names,
+                         "Location": "", "Sessions": [["Qualifying"] for _ in names]})
 
 
 def _live_events(year: int) -> pd.DataFrame:
@@ -90,9 +106,7 @@ def load_session(year: int, round_number: int, session_name: str, cache_dir: str
     if missing:
         raise SessionDataUnavailable(
             "Lap timing or telemetry for this session couldn't be downloaded. "
-            "If the session was in the last few days the data may not be published yet. "
-            "On the hosted website, live downloads from F1 are often blocked: pick a race marked ⚡ "
-            "(saved in the app), or run the app on your own computer.")
+            "Since October 2026 F1 requires an F1TV login for this data (FastF1 >= 3.9 supports it).")
     return s
 
 
@@ -322,11 +336,143 @@ def saved_index(year: int, data_dir: str | Path | None = None) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["RoundNumber", "EventName", "Session"])
 
 
-def get_session_data(year: int, round_number: int, session_name: str,
+def get_session_data(year: int, round_number: int, session_name: str, event_name: str | None = None,
                      data_dir: str | Path | None = None) -> SessionData:
-    """Saved copy if there is one, otherwise download live with FastF1."""
+    """Where the data comes from, in order:
+
+    1. a copy saved in this repo (data/laps/, made by scripts/build_lap_data.py)
+    2. TracingInsights' public F1 data on GitHub (free, no login)
+    3. FastF1 directly from F1 (since Oct 2026 this needs an F1TV login)
+    """
     data_dir = Path(data_dir) if data_dir is not None else SAVED_DIR
     saved = load_saved_session(year, round_number, session_name, data_dir)
     if saved is not None:
         return saved
-    return session_data_from_fastf1(year, round_number, session_name)
+    errors = []
+    if event_name:
+        try:
+            return session_data_from_tracinginsights(year, round_number, event_name, session_name)
+        except Exception as e:
+            errors.append(f"TracingInsights: {e}")
+    try:
+        return session_data_from_fastf1(year, round_number, session_name)
+    except Exception as e:
+        errors.append(f"FastF1: {e}")
+    raise SessionDataUnavailable(
+        "No lap data could be loaded for this session. "
+        "If it was in the last day or so, the public data may not be uploaded yet. Details: " + " | ".join(errors))
+
+
+# ---------------------------------------------------------------- TracingInsights source
+TI_BASE = "https://raw.githubusercontent.com/TracingInsights/{year}/main/{event}/{session}/"
+
+
+def _ti_get(url: str, session=None, timeout: float = 20.0):
+    import requests
+
+    r = (session or requests).get(url, timeout=timeout)
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    return r.json()
+
+
+def _num(v):
+    """TracingInsights stores missing values as the string 'None'."""
+    if v is None or v == "None" or v == "":
+        return np.nan
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return np.nan
+
+
+def _ti_fastest(laptimes: dict) -> dict | None:
+    """Fastest counted lap: valid time, not deleted; personal-best laps preferred."""
+    n = len(laptimes.get("lap", []))
+    rows = []
+    for i in range(n):
+        t = _num(laptimes["time"][i])
+        deleted = bool(laptimes.get("del", [False] * n)[i] in (True, "True"))
+        if np.isfinite(t) and not deleted:
+            rows.append(dict(i=i, time=t, pb=laptimes.get("pb", [False] * n)[i] in (True, "True")))
+    if not rows:
+        return None
+    pool = [r for r in rows if r["pb"]] or rows
+    best = min(pool, key=lambda r: r["time"])
+    i = best["i"]
+    col = lambda k: laptimes.get(k, [None] * n)[i]  # noqa: E731
+    return {"LapTime": best["time"], "S1": _num(col("s1")), "S2": _num(col("s2")), "S3": _num(col("s3")),
+            "Compound": col("compound") or "", "TyreLife": _num(col("life")),
+            "LapNumber": _num(col("lap"))}
+
+
+def _ti_telemetry(tel: dict) -> pd.DataFrame:
+    t = tel.get("tel", tel)
+    df = pd.DataFrame({
+        "Distance": [_num(v) for v in t["distance"]],
+        "Time": [_num(v) for v in t["time"]],
+        "Speed": [_num(v) for v in t["speed"]],
+        "Throttle": [_num(v) for v in t["throttle"]],
+        "Brake": [_num(v) for v in t["brake"]],
+        "Gear": [_num(v) for v in t["gear"]],
+        "X": [_num(v) for v in t["x"]],
+        "Y": [_num(v) for v in t["y"]],
+    }).dropna(subset=["Distance", "Time"])
+    df["Brake"] = (df["Brake"].fillna(0) > 0).astype(float) * 100
+    df["Throttle"] = df["Throttle"].clip(0, 100)
+    df["Time"] -= df["Time"].iloc[0]
+    df["Distance"] -= df["Distance"].iloc[0]
+    df = df.ffill().bfill()
+    return df[df["Distance"].diff().fillna(1) > 0].reset_index(drop=True)
+
+
+def session_data_from_tracinginsights(year: int, round_number: int, event_name: str,
+                                      session_name: str, workers: int = 8) -> SessionData:
+    """Load a session from TracingInsights' public GitHub data (Apache-2.0)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import quote
+
+    import requests
+
+    base = TI_BASE.format(year=year, event=quote(event_name), session=quote(session_name))
+    http = requests.Session()
+    info = _ti_get(base + "drivers.json", http)
+    if not info or not info.get("drivers"):
+        raise SessionDataUnavailable(f"not found in TracingInsights/{year} ({event_name} / {session_name})")
+    drv_list = info["drivers"]
+    drivers = pd.DataFrame({
+        "Abbreviation": [d["driver"] for d in drv_list],
+        "FullName": [f"{d.get('fn', '')} {d.get('ln', '')}".strip() for d in drv_list],
+        "TeamName": [d.get("team", "") for d in drv_list],
+        "TeamColor": [d.get("tc", "") for d in drv_list],
+        "Position": [float(i + 1) for i in range(len(drv_list))],  # file lists drivers in classification order
+    })
+
+    def one(drv):
+        lt = _ti_get(base + quote(drv) + "/laptimes.json", http)
+        summ = _ti_fastest(lt) if lt else None
+        if summ is None:
+            return drv, None
+        tel = _ti_get(base + quote(drv) + f"/{int(summ['LapNumber'])}_tel.json", http)
+        if not tel:
+            return drv, None
+        return drv, (_ti_telemetry(tel), summ)
+
+    with ThreadPoolExecutor(workers) as ex:
+        results = list(ex.map(one, drivers["Abbreviation"]))
+    laps = {d: v for d, v in results if v is not None and len(v[0]) > 50}
+    if len(laps) < 2:
+        raise SessionDataUnavailable("fewer than two drivers have lap telemetry in TracingInsights")
+
+    corners, rotation = None, 0.0
+    try:
+        c = _ti_get(base + "corners.json", http)
+        if c:
+            corners = pd.DataFrame({"Number": c["CornerNumber"], "Letter": c.get("CornerLetter", [""] * len(c["CornerNumber"])),
+                                    "Distance": c["Distance"], "X": c["X"], "Y": c["Y"]})
+            rotation = float(c.get("Rotation", 0.0) or 0.0)
+    except Exception:
+        pass
+    return SessionData(year, round_number, event_name, session_name, drivers, laps, corners, rotation,
+                       "tracinginsights")

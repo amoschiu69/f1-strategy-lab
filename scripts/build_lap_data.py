@@ -1,7 +1,8 @@
-"""Download qualifying telemetry with FastF1 and save it into the repo (data/laps/).
+"""Optional: save qualifying telemetry into the repo (data/laps/) so the app
+loads those sessions instantly instead of downloading them.
 
-The hosted website can't reach F1's timing server, so it reads these saved
-files instead. Run this on your own computer, then commit and push data/laps.
+Data comes from TracingInsights' public GitHub data (or FastF1 with an F1TV
+login). The app works without this; it's only a speed-up.
 
 Examples
 --------
@@ -32,7 +33,10 @@ def main(argv=None):
     ap.add_argument("--cache", default=str(ROOT / "data" / "fastf1_cache"))
     a = ap.parse_args(argv)
 
-    events = T._live_events(a.year)
+    try:
+        events = T._live_events(a.year)
+    except Exception:
+        events = T._ti_events(a.year)
     if a.gp:
         events = events[events["EventName"].str.contains(a.gp, case=False)
                         | events["Location"].astype(str).str.contains(a.gp, case=False)]
@@ -52,7 +56,7 @@ def main(argv=None):
             continue
         t0 = time.time()
         try:
-            sd = T.session_data_from_fastf1(a.year, rnd, sess, cache_dir=a.cache)
+            sd = T.get_session_data(a.year, rnd, sess, event_name=name)
             if len(sd.laps) < 2:
                 raise T.SessionDataUnavailable("fewer than two drivers with a lap")
             path = T.save_session_data(sd)

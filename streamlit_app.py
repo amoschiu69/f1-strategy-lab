@@ -32,8 +32,8 @@ def cached_events(year: int) -> pd.DataFrame:
 
 
 @st.cache_resource(show_spinner=False, max_entries=8)
-def cached_session(year: int, rnd: int, name: str) -> T.SessionData:
-    return T.get_session_data(year, rnd, name)
+def cached_session(year: int, rnd: int, event_name: str, name: str) -> T.SessionData:
+    return T.get_session_data(year, rnd, name, event_name)
 
 
 def fmt_lap(s: float) -> str:
@@ -66,13 +66,11 @@ sessions = event["Sessions"]
 session_name = sessions[0] if len(sessions) == 1 else st.sidebar.radio(
     "Session", sessions, index=sessions.index("Qualifying") if "Qualifying" in sessions else 0)
 if events["SavedSessions"].str.len().sum() > 0:
-    st.sidebar.caption("⚡ = saved in the app, loads instantly. Other races are downloaded live, "
-                       "which may not work on the hosted site.")
+    st.sidebar.caption("⚡ = saved in the app.")
 
-with st.spinner(f"Loading {year} {event['EventName']} {session_name}… "
-                "(first load of a session takes ~30–60 s, then it's cached)"):
+with st.spinner(f"Loading {year} {event['EventName']} {session_name}…"):
     try:
-        session = cached_session(year, int(event["RoundNumber"]), session_name)
+        session = cached_session(year, int(event["RoundNumber"]), event["EventName"], session_name)
         drivers = session.drivers
     except T.SessionDataUnavailable as e:
         st.warning(f"**{year} {event['EventName']} {session_name}:** {e}")
@@ -95,7 +93,8 @@ def drv_label(i):
 ia = st.sidebar.selectbox("Driver A", range(len(drivers)), format_func=drv_label, index=0)
 ib = st.sidebar.selectbox("Driver B", range(len(drivers)), format_func=drv_label, index=1)
 n_mini = st.sidebar.slider("Mini-sectors on track map", 10, 50, 25, step=5)
-st.sidebar.caption("Data: FastF1 (unofficial F1 timing). Not affiliated with Formula 1.")
+st.sidebar.caption("Data: [TracingInsights](https://github.com/TracingInsights) public F1 data "
+                   "(Apache-2.0) and FastF1. Unofficial; not affiliated with Formula 1.")
 
 A, B = drivers.iloc[ia], drivers.iloc[ib]
 a, b = A["Abbreviation"], B["Abbreviation"]

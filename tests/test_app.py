@@ -16,6 +16,12 @@ def fake_fastf1(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "src"))
     import fastf1  # noqa: F401  (the fake)
     assert getattr(fastf1, "FAKE", False)
+    # keep app tests offline: no TracingInsights downloads
+    from f1lab import telemetry as T
+
+    def no_ti(*a, **k):
+        raise T.SessionDataUnavailable("disabled in tests")
+    monkeypatch.setattr(T, "session_data_from_tracinginsights", no_ti)
     yield
     sys.modules.pop("fastf1", None)
     if real is not None:
@@ -115,3 +121,29 @@ def test_app_works_from_saved_data_when_f1_unreachable(fake_fastf1, tmp_path, mo
     titles = [t.value for t in at.title]
     assert any("VER vs NOR" in t and "Bahrain" in t for t in titles), titles
     assert len(at.get("plotly_chart")) == 2
+
+
+def test_tracinginsights_parsing():
+    sys.path.insert(0, str(ROOT / "src"))
+    from f1lab import telemetry as T
+    laps = {"lap": [1, 2, 3, 4], "time": ["None", 90.5, 89.9, 90.1], "del": [False, False, True, False],
+            "pb": [False, True, True, False], "s1": ["None", 28.0, 27.9, 28.1], "s2": [1, 2, 3, 4],
+            "s3": [1, 2, 3, 4], "compound": ["SOFT"] * 4, "life": [1, 2, 3, 4]}
+    best = T._ti_fastest(laps)
+    assert best["LapNumber"] == 2 and best["LapTime"] == 90.5  # lap 3 deleted, lap 4 not a PB
+    tel = {"tel": {"distance": [0.5, 3, 3, 10], "time": [0.0, 0.1, 0.15, 0.3], "speed": [80, 90, 91, 100],
+                   "throttle": [100, 100, 101, 100], "brake": [0, 1, 0, 0], "gear": [2, 2, 2, 3],
+                   "x": [0, 1, 1, 2], "y": [0, 0, 0, 1]}}
+    df = T._ti_telemetry(tel)
+    assert df["Distance"].is_monotonic_increasing and df["Distance"].iloc[0] == 0
+    assert df["Throttle"].max() <= 100 and set(df["Brake"]) <= {0.0, 100.0}
+
+
+@pytest.mark.skipif(not __import__("os").environ.get("F1LAB_NETWORK"), reason="set F1LAB_NETWORK=1 to run")
+def test_tracinginsights_real_session():
+    sys.path.insert(0, str(ROOT / "src"))
+    from f1lab import telemetry as T
+    sd = T.session_data_from_tracinginsights(2025, 4, "Bahrain Grand Prix", "Qualifying")
+    assert sd.drivers["Abbreviation"].iloc[0] == "PIA"
+    assert abs(sd.lap("PIA")[1]["LapTime"] - 89.841) < 1e-6
+    assert sd.corners is not None and len(sd.laps) >= 18
